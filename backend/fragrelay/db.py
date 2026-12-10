@@ -106,7 +106,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         body_bytes INTEGER NOT NULL,
         promoted_at TEXT NOT NULL DEFAULT (datetime('now')),
         checksum_hex TEXT NOT NULL,
-        completeness_verified INTEGER NOT NULL DEFAULT 1
+        completeness_verified INTEGER NOT NULL DEFAULT 1,
+        overwrite_count INTEGER NOT NULL DEFAULT 0
     );
     """,
     """
@@ -118,7 +119,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         reason TEXT NOT NULL,
         stored_at TEXT NOT NULL DEFAULT (datetime('now')),
         gateway_code TEXT NOT NULL,
-        expires_at TEXT
+        expires_at TEXT,
+        quarantine_key TEXT,
+        adjudicated_at TEXT,
+        source_session_id INTEGER
     );
     """,
     """
@@ -162,9 +166,46 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_cold_session ON cold_fragments(session_key);
     """,
+    """
+    CREATE TABLE IF NOT EXISTS late_residual_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        quarantine_key TEXT NOT NULL UNIQUE,
+        session_key TEXT NOT NULL,
+        message_uid TEXT NOT NULL,
+        seq_no INTEGER NOT NULL,
+        payload_b64 TEXT NOT NULL,
+        checksum_hex TEXT NOT NULL,
+        gateway_code TEXT NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'quarantined',
+        received_at TEXT NOT NULL DEFAULT (datetime('now')),
+        adjudicated_at TEXT,
+        detail_json TEXT NOT NULL DEFAULT '{}'
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_late_ledger_message ON late_residual_ledger(message_uid);
+    """,
+)
+
+# Indexes that depend on columns added by _MIGRATION_COLUMNS, so they can only
+# be created after the ALTER TABLE backfill has run.
+_POST_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_cold_quarantine
+        ON cold_fragments(quarantine_key) WHERE quarantine_key IS NOT NULL;
+    """,
 )
 
 _local = threading.local()
+
+# Columns added after the initial schema. init_schema() backfills them on
+# existing databases so a stale sqlite file from an earlier run still starts.
+_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("formal_messages", "overwrite_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("cold_fragments", "quarantine_key", "TEXT"),
+    ("cold_fragments", "adjudicated_at", "TEXT"),
+    ("cold_fragments", "source_session_id", "INTEGER"),
+)
 
 
 def db_path() -> Path:
@@ -178,10 +219,11 @@ def db_path() -> Path:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path()), check_same_thread=False)
+    conn = sqlite3.connect(str(db_path()), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
@@ -192,6 +234,12 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
     try:
         for stmt in _SCHEMA_STATEMENTS:
             conn.executescript(stmt)
+        for table, column, decl in _MIGRATION_COLUMNS:
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        for stmt in _POST_MIGRATION_STATEMENTS:
+            conn.executescript(stmt)
         if owns:
             conn.commit()
     finally:
@@ -200,9 +248,18 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
 
 
 @contextmanager
-def transaction() -> Generator[sqlite3.Connection, None, None]:
+def transaction(*, immediate: bool = False) -> Generator[sqlite3.Connection, None, None]:
+    """Yield a connection inside one write transaction.
+
+    ``immediate=True`` issues ``BEGIN IMMEDIATE`` so the writer lock is taken
+    before the connection's first read. Without it two sqlite connections can
+    both read the same row and then race to write it (a classic lost update
+    on the read-then-write paths used by the late-residual guard).
+    """
     conn = connect()
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:

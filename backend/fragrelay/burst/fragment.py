@@ -43,7 +43,7 @@ def _version_row(conn, tag: str):
 
 def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
     """Mainline fragment ingest with bitmap update and optional promotion."""
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         gw = db.fetch_one(conn, "SELECT * FROM mesh_gateways WHERE gateway_code=?", (packet.gateway_code,))
         if not gw:
             raise ValueError(f"未知网关 {packet.gateway_code}")
@@ -66,6 +66,65 @@ def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
             version_tag=packet.version_tag,
         )
         session_id = int(session["id"])
+
+        # Cut 03 guard: a fragment that reaches a session whose message is
+        # already confirmed in the formal registry is a late residual. It must
+        # never touch fragment_ingress, the bitmap, the preview or the formal
+        # body; it goes to the residual cold store instead (乙路径). This runs
+        # inside BEGIN IMMEDIATE, so the formal row read below cannot be
+        # invalidated by a concurrent promotion or a competing late fragment.
+        confirmed = db.fetch_one(
+            conn, "SELECT * FROM formal_messages WHERE session_id=?", (session_id,)
+        )
+        if confirmed is not None:
+            # A byte-for-byte retransmission of an already-ingested fragment is
+            # not a residual: it exists in ingress unchanged and must not be
+            # double-booked into the cold store.
+            original = db.fetch_one(
+                conn,
+                "SELECT payload_b64, checksum_hex FROM fragment_ingress WHERE session_id=? AND seq_no=?",
+                (session_id, packet.seq_no),
+            )
+            if (
+                original is not None
+                and original["payload_b64"] == packet.payload_b64
+                and original["checksum_hex"] == packet.checksum_hex.lower()
+            ):
+                db.journal_event(
+                    conn,
+                    session_id,
+                    "duplicate_fragment",
+                    {"seq_no": packet.seq_no, "after_promotion": True},
+                )
+                return {
+                    "status": "duplicate",
+                    "session_id": session_id,
+                    "preview": {
+                        "text": confirmed["body_text"],
+                        "bytes": int(confirmed["body_bytes"]),
+                        "source": "formal_snapshot",
+                    },
+                    "bitmap": bitmap.snapshot(conn, session_id),
+                    "promoted": None,
+                }
+
+            from backend.fragrelay.burst.cuts import cut03_late_over_formal
+
+            result = cut03_late_over_formal.quarantine_late_residual(
+                conn,
+                session=session,
+                formal=confirmed,
+                seq_no=packet.seq_no,
+                payload_b64=packet.payload_b64,
+                checksum_hex=packet.checksum_hex,
+                gateway_code=packet.gateway_code,
+            )
+            return {
+                **result,
+                "fragment_id": None,
+                "bitmap": bitmap.snapshot(conn, session_id),
+                "promoted": None,
+            }
 
         dup = db.fetch_one(
             conn,
@@ -214,15 +273,35 @@ def export_session_fragments(session_key: str) -> dict[str, Any]:
         sess = db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE session_key=?", (session_key,))
         if not sess:
             raise ValueError("会话不存在")
+        sid = int(sess["id"])
         frags = db.fetch_all(
             conn,
             "SELECT seq_no, payload_b64, checksum_hex, received_at FROM fragment_ingress WHERE session_id=? ORDER BY seq_no",
-            (int(sess["id"]),),
+            (sid,),
+        )
+        formal = db.fetch_one(conn, "SELECT * FROM formal_messages WHERE session_id=?", (sid,))
+        late = db.fetch_all(
+            conn,
+            "SELECT * FROM cold_fragments WHERE session_key=? AND quarantine_key IS NOT NULL ORDER BY id",
+            (session_key,),
         )
         return {
             "session": db.row_to_dict(sess),
             "fragments": db.rows_to_dicts(frags),
-            "bitmap": bitmap.snapshot(conn, int(sess["id"])),
+            "bitmap": bitmap.snapshot(conn, sid),
+            # Confirmed sessions preview from the frozen formal body; the late
+            # residuals are listed separately and never folded into the body.
+            "preview": {
+                "text": formal["body_text"] if formal else rebuild_preview(conn, sid)["text"],
+                "bytes": int(formal["body_bytes"]) if formal else None,
+                "is_complete": True if formal else None,
+                "source": "formal_snapshot" if formal else "ingress_preview",
+                "overwrite_count": int(formal["overwrite_count"]) if formal else 0,
+            }
+            if formal
+            else None,
+            "formal": db.row_to_dict(formal),
+            "late_residuals": db.rows_to_dicts(late),
         }
 
 

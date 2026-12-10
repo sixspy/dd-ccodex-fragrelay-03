@@ -13,10 +13,10 @@ function useApi(tokenRef) {
 }
 
 const PAGE_META = [
-  { id: 'login', title: '登录' },
-  { id: 'burst', title: '突发片投喂' },
   { id: 'preview', title: '拼包预览' },
   { id: 'formal', title: '正式报文册' },
+  { id: 'login', title: '登录' },
+  { id: 'burst', title: '突发片投喂' },
   { id: 'cold', title: '残片冷库' },
   { id: 'airperf', title: '空口时延板' },
 ];
@@ -385,7 +385,7 @@ function fmtLatency_39(ms) {
 createApp({
   setup() {
     const token = ref(localStorage.getItem('fragrelay_token') || '');
-    const page = ref(token.value ? 'burst' : 'login');
+    const page = ref(token.value ? 'preview' : 'login');
     const operator = ref(null);
     const error = ref('');
     const loading = ref(false);
@@ -424,7 +424,7 @@ createApp({
         token.value = data.token;
         localStorage.setItem('fragrelay_token', data.token);
         operator.value = data;
-        page.value = 'burst';
+        page.value = 'preview';
         await refreshAll();
       } catch (e) {
         error.value = e.message;
@@ -475,12 +475,22 @@ createApp({
     }
 
     function previewAssembledText(data) {
+      // A confirmed session previews from the frozen formal body, never by
+      // re-joining ingress payloads (a late residual must not read as a revision).
+      if (data && data.preview && typeof data.preview.text === 'string') {
+        return data.preview.text;
+      }
       if (!data || !Array.isArray(data.fragments)) return '';
       return data.fragments
         .slice()
         .sort((a, b) => (a.seq_no || 0) - (b.seq_no || 0))
         .map((f) => decodePayloadB64(f.payload_b64))
         .join('');
+    }
+
+    function lateColdCount(data) {
+      if (!data || !Array.isArray(data.late_residuals)) return 0;
+      return data.late_residuals.length;
     }
 
     function bitmapLabel(bm) {
@@ -567,7 +577,7 @@ createApp({
       recentFrags, openSessions, bitmapBoard, formalList, coldData, airRows,
       previewKey, previewData, burstForm, navItems,
       doLogin, logout, submitBurst, refreshAll, loadPreview, PAGE_META,
-      previewAssembledText, bitmapLabel, missingLabel,
+      previewAssembledText, bitmapLabel, missingLabel, lateColdCount,
       fmtLatency_0, fmtLatency_1, fmtLatency_2,
     };
   },
@@ -649,7 +659,21 @@ createApp({
                 {{ bitmapLabel(previewData.bitmap) }}
               </span></p>
               <div class="bitmap-bar">{{ (previewData.bitmap && previewData.bitmap.mask_hex) || '—' }}</div>
+              <p v-if="previewData.formal">
+                已确认正文（冻结，覆盖次数 {{ (previewData.preview && previewData.preview.overwrite_count) ?? 0 }}）
+              </p>
               <div class="preview-box">{{ previewAssembledText(previewData) }}</div>
+              <p v-if="lateColdCount(previewData)" class="tag warn">
+                晚到残片 {{ lateColdCount(previewData) }} 片已隔离至残片冷库，未并入正文
+              </p>
+              <table v-if="lateColdCount(previewData)" class="data">
+                <thead><tr><th>晚到序</th><th>网关</th><th>隔离原因</th></tr></thead>
+                <tbody>
+                  <tr v-for="r in previewData.late_residuals" :key="r.id">
+                    <td>{{ r.seq_no }}</td><td>{{ r.gateway_code }}</td><td>{{ r.reason }}</td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
           <div class="card">
@@ -671,12 +695,13 @@ createApp({
         <section v-if="page === 'formal' && token" class="card">
           <h2>正式报文册</h2>
           <table class="data">
-            <thead><tr><th>报文 UID</th><th>网关</th><th>字节</th><th>升册时间</th></tr></thead>
+            <thead><tr><th>报文 UID</th><th>网关</th><th>字节</th><th>覆盖次数</th><th>升册时间</th></tr></thead>
             <tbody>
               <tr v-for="m in formalList" :key="m.id">
                 <td>{{ m.message_uid }}</td>
                 <td>{{ m.callsign }}</td>
                 <td>{{ m.body_bytes }}</td>
+                <td>{{ m.overwrite_count ?? 0 }}</td>
                 <td>{{ m.promoted_at }}</td>
               </tr>
             </tbody>
@@ -688,13 +713,14 @@ createApp({
 
         <section v-if="page === 'cold' && token" class="card">
           <h2>残片冷库</h2>
-          <p>存量 {{ coldData.summary.total }} 片</p>
+          <p>存量 {{ coldData.summary.total }} 片 · 晚到隔离 {{ coldData.summary.late_quarantined || 0 }} 片</p>
           <table class="data">
-            <thead><tr><th>会话</th><th>序</th><th>网关</th><th>原因</th></tr></thead>
+            <thead><tr><th>会话</th><th>序</th><th>网关</th><th>原因</th><th>裁定</th></tr></thead>
             <tbody>
               <tr v-for="c in coldData.items" :key="c.id">
                 <td>{{ c.session_key }}</td><td>{{ c.seq_no }}</td>
                 <td>{{ c.gateway_code }}</td><td>{{ c.reason }}</td>
+                <td><span v-if="c.quarantine_key" :class="['tag', c.adjudicated_at ? 'ok' : 'warn']">{{ c.adjudicated_at ? '已裁定' : '待裁定' }}</span><span v-else>—</span></td>
               </tr>
             </tbody>
           </table>

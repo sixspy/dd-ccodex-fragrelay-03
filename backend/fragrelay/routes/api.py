@@ -41,6 +41,11 @@ class ColdStoreBody(BaseModel):
     reason: str = "manual_residual"
 
 
+class AdjudicateBody(BaseModel):
+    quarantine_key: str
+    outcome: str = "rejected"
+
+
 class LatencyBody(BaseModel):
     gateway_code: str
     sample_ms: float
@@ -138,6 +143,25 @@ def cold_store_api(body: ColdStoreBody, authorization: str | None = Header(defau
     return cold_store.store_residual(
         body.session_key, body.seq_no, body.payload_b64, body.gateway_code, body.reason
     )
+
+
+@router.post("/cold/adjudicate")
+def cold_adjudicate(body: AdjudicateBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    auth.require_mesh_operator(_token(authorization))
+    from backend.fragrelay.burst.cuts import cut03_late_over_formal
+
+    result = cut03_late_over_formal.adjudicate(body.quarantine_key, body.outcome)
+    if result is None:
+        raise HTTPException(status_code=404, detail="隔离残片不存在")
+    return result
+
+
+@router.get("/late/report/{session_key}")
+def late_report(session_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    auth.require_mesh_operator(_token(authorization))
+    from backend.fragrelay.burst.cuts import cut03_late_over_formal
+
+    return cut03_late_over_formal.report(session_key)
 
 
 @router.get("/airperf/board")

@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | 1 | 分片号回绕 | `burst/cuts/cut01_seq_wrap.py` |
 | 2 | 位图谎称齐套 | `cut02_bitmap_false_complete.py` |
-| 3 | 晚到残片顶正式 | `cut03_late_over_formal.py` |
+| 3 | 晚到残片顶正式（已接入：乙路径隔离） | `cut03_late_over_formal.py` |
 | 4 | 重复片双计 | `cut04_duplicate_double_count.py` |
 | 5 | 总片数小于已收 | `cut05_total_lt_received.py` |
 | 6 | 突发窗超时残片 | `cut06_burst_window_timeout.py` |
@@ -19,3 +19,11 @@
 | 15 | 残片冷库混读假绿 | `cut15_cold_mixed_read_green.py` |
 
 默认 `POST /api/cuts/cutNN` 返回 `status: pending`，不写正式报文册。
+
+## cut03 已接入（晚到残片禁覆盖已确认）
+
+- 选定路径：**乙** — 晚到残片撞已上正式报文时进《残片冷库》隔离，正文与覆盖次数零增改写；甲（拒写不隔离）与乙不得混用。
+- 主写路径 `POST /api/burst/ingest`：已确认会话收到不同字节的晚到片返回 `late_quarantined`（重复字节仍为 `duplicate`）。
+- 三面同源：正文/校验和、`formal_messages.overwrite_count`、冷库行与 `late_residual_ledger` 在同一 `BEGIN IMMEDIATE` 事务落库。
+- 裁定：`POST /api/cold/adjudicate`（或 `POST /api/cuts/cut03` + `action: adjudicate`）；裁定前后正文均不动。
+- 同源报告：`GET /api/late/report/{session_key}`；压测见 `tests/test_cut03_late_over_formal.py`。
